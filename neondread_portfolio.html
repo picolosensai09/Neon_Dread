@@ -1,0 +1,580 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>NEON DREAD | Mobile Edition</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #050505;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            font-family: 'Courier New', Courier, monospace;
+            cursor: none;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        canvas {
+            box-shadow: 0 0 30px rgba(0, 255, 255, 0.1);
+            background-color: #020202;
+            /* Prevents scrolling/zooming on mobile while playing */
+            touch-action: none; 
+        }
+
+        #scanlines {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: linear-gradient(
+                to bottom,
+                rgba(255,255,255,0),
+                rgba(255,255,255,0) 50%,
+                rgba(0,0,0,0.2) 50%,
+                rgba(0,0,0,0.2)
+            );
+            background-size: 100% 4px;
+            pointer-events: none;
+            z-index: 10;
+        }
+
+        #noise {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            opacity: 0.05;
+            pointer-events: none;
+            background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)'/%3E%3C/svg%3E");
+            z-index: 12;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="scanlines"></div>
+    <div id="noise"></div>
+    <canvas id="gameCanvas"></canvas>
+
+<script>
+/**
+ * NEON DREAD - Mobile & Portfolio Edition
+ * Features: 
+ * - Virtual Joystick (Touch)
+ * - LocalStorage Persistence
+ * - Procedural Audio & Visuals
+ * - Integrity System (Lives)
+ */
+
+// --- CONFIGURATION ---
+const PALETTE = {
+    bg: '#020202',
+    cmyk_c: '#00ffff', // Cyan
+    cmyk_m: '#ff00ff', // Magenta
+    cmyk_y: '#ffff00', // Yellow
+    danger: '#ff2a2a', // Red
+    white:  '#ffffff', 
+    text:   '#e0e0e0'
+};
+
+const DEBUG = { enabled: false, color: PALETTE.cmyk_y };
+
+// --- MATH UTILS ---
+const Math2 = {
+    rand: (min, max) => Math.random() * (max - min) + min,
+    lerp: (start, end, amt) => (1 - amt) * start + amt * end,
+    dist: (a, b) => Math.hypot(a.x - b.x, a.y - b.y),
+    clamp: (num, min, max) => Math.min(Math.max(num, min), max)
+};
+
+// --- AUDIO ENGINE ---
+class Synth {
+    constructor() {
+        this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.25;
+        this.master.connect(this.ctx.destination);
+        
+        this.filter = this.ctx.createBiquadFilter();
+        this.filter.type = 'lowpass';
+        this.filter.frequency.value = 800;
+        this.filter.connect(this.master);
+    }
+
+    playTone(freq, type, duration, vol = 1) {
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, this.ctx.currentTime);
+        gain.gain.setValueAtTime(vol, this.ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + duration);
+        osc.connect(gain);
+        gain.connect(this.filter);
+        osc.start();
+        osc.stop(this.ctx.currentTime + duration);
+    }
+
+    playDamage() {
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(150, this.ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(50, this.ctx.currentTime + 0.2);
+        gain.gain.setValueAtTime(0.3, this.ctx.currentTime);
+        gain.gain.linearRampToValueAtTime(0, this.ctx.currentTime + 0.2);
+        osc.connect(gain);
+        gain.connect(this.master); 
+        osc.start();
+        osc.stop(this.ctx.currentTime + 0.2);
+    }
+
+    playNoise(duration) {
+        const bufferSize = this.ctx.sampleRate * duration;
+        const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+        const data = buffer.getChannelData(0);
+        for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+        const noise = this.ctx.createBufferSource();
+        noise.buffer = buffer;
+        const gain = this.ctx.createGain();
+        gain.gain.setValueAtTime(0.1, this.ctx.currentTime);
+        gain.gain.linearRampToValueAtTime(0, this.ctx.currentTime + duration);
+        noise.connect(gain);
+        gain.connect(this.filter);
+        noise.start();
+    }
+
+    setFilter(stress) {
+        const freq = Math2.lerp(20000, 200, stress);
+        this.filter.frequency.setTargetAtTime(freq, this.ctx.currentTime, 0.5);
+    }
+}
+
+// --- RENDERER ---
+class Renderer {
+    static drawRGB(ctx, x, y, drawFn, intensity = 0) {
+        if (intensity < 0.1) { drawFn(ctx, x, y, null); return; }
+        const offset = intensity * 8;
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen'; 
+        ctx.fillStyle = '#ff0000'; drawFn(ctx, x - offset, y - offset, '#ff0000');
+        ctx.fillStyle = '#00ff00'; drawFn(ctx, x, y, '#00ff00');
+        ctx.fillStyle = '#0000ff'; drawFn(ctx, x + offset, y + offset, '#0000ff');
+        ctx.restore();
+    }
+
+    static glitchText(text, sanity) {
+        if (sanity > 0.8) return text;
+        const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@#$%&';
+        let output = '';
+        for (let i = 0; i < text.length; i++) {
+            if (Math.random() > sanity) output += chars[Math.floor(Math.random() * chars.length)];
+            else output += text[i];
+        }
+        return output;
+    }
+}
+
+// --- ENTITIES ---
+class Player {
+    constructor(w, h) {
+        this.pos = { x: w/2, y: h/2 };
+        this.vel = { x: 0, y: 0 };
+        this.acc = 0.8;
+        this.drag = 0.92;
+        this.radius = 8;
+        this.sanity = 1.0; 
+        this.lives = 3;
+        this.invulnTimer = 0; 
+    }
+
+    update(input, w, h) {
+        if (this.invulnTimer > 0) this.invulnTimer--;
+
+        if (input.up) this.vel.y -= this.acc;
+        if (input.down) this.vel.y += this.acc;
+        if (input.left) this.vel.x -= this.acc;
+        if (input.right) this.vel.x += this.acc;
+
+        this.vel.x *= this.drag;
+        this.vel.y *= this.drag;
+        this.pos.x += this.vel.x;
+        this.pos.y += this.vel.y;
+
+        if (this.pos.x < 0 || this.pos.x > w) { this.pos.x = Math2.clamp(this.pos.x,0,w); this.vel.x *= -0.5; }
+        if (this.pos.y < 0 || this.pos.y > h) { this.pos.y = Math2.clamp(this.pos.y,0,h); this.vel.y *= -0.5; }
+        
+        this.sanity = Math.min(this.sanity + 0.0005, 1.0);
+    }
+
+    takeDamage() {
+        if (this.invulnTimer > 0) return false;
+        this.lives--;
+        this.invulnTimer = 120;
+        this.sanity = Math.max(0, this.sanity - 0.3);
+        return true;
+    }
+
+    draw(ctx) {
+        if (this.invulnTimer > 0 && Math.floor(Date.now() / 50) % 2 === 0) return;
+        const renderShape = (c, x, y, color) => {
+            c.beginPath();
+            c.arc(x, y, this.radius, 0, Math.PI * 2);
+            c.fillStyle = this.invulnTimer > 0 ? PALETTE.white : (color || PALETTE.cmyk_c);
+            c.fill();
+            if (!color) { c.strokeStyle = '#fff'; c.lineWidth = 2; c.stroke(); }
+        };
+        Renderer.drawRGB(ctx, this.pos.x, this.pos.y, renderShape, 1 - this.sanity);
+    }
+}
+
+class Enemy {
+    constructor(w, h, type) {
+        this.type = type;
+        this.timer = 0;
+        const angle = Math.random() * Math.PI * 2;
+        const radius = Math.max(w, h) * 0.6;
+        this.pos = { x: (w/2) + Math.cos(angle) * radius, y: (h/2) + Math.sin(angle) * radius };
+        this.vel = {x:0, y:0};
+        
+        if (type === 'leech') { this.speed = Math2.rand(2, 4); this.size = 6; } 
+        else if (type === 'phantom') { this.speed = 1.5; this.size = 15; this.pos.x = Math2.rand(50, w-50); this.pos.y = Math2.rand(50, h-50); }
+    }
+
+    update(target) {
+        const angle = Math.atan2(target.pos.y - this.pos.y, target.pos.x - this.pos.x);
+        if (this.type === 'leech') {
+            this.pos.x += Math.cos(angle) * this.speed;
+            this.pos.y += Math.sin(angle) * this.speed;
+        } else if (this.type === 'phantom') {
+            this.timer++;
+            if (this.timer > 120) {
+                this.pos.x += Math2.rand(-100, 100);
+                this.pos.y += Math2.rand(-100, 100);
+                this.timer = 0;
+            }
+        }
+    }
+
+    draw(ctx, glitchIntensity) {
+        const renderShape = (c, x, y, color) => {
+            c.save(); c.translate(x, y);
+            if (this.type === 'leech') {
+                c.rotate(Math.atan2(this.vel.y, this.vel.x));
+                c.fillStyle = color || PALETTE.cmyk_m;
+                c.beginPath(); c.moveTo(10, 0); c.lineTo(-5, 5); c.lineTo(-5, -5); c.fill();
+            } else {
+                c.strokeStyle = color || PALETTE.danger;
+                c.strokeRect(-this.size/2, -this.size/2, this.size, this.size);
+            }
+            c.restore();
+        };
+        Renderer.drawRGB(ctx, this.pos.x, this.pos.y, renderShape, glitchIntensity);
+    }
+}
+
+// --- MAIN ENGINE ---
+
+class Game {
+    constructor() {
+        this.canvas = document.getElementById('gameCanvas');
+        this.ctx = this.canvas.getContext('2d');
+        this.resize();
+        
+        this.synth = new Synth();
+        this.state = 'MENU'; 
+        this.input = { up: false, down: false, left: false, right: false };
+        this.touch = { active: false, startX: 0, startY: 0, currX: 0, currY: 0 };
+        
+        this.entities = { player: null, enemies: [] };
+        this.metrics = { start: 0, now: 0 };
+        this.narrative = { active: false, text: "", alpha: 0 };
+        
+        this.shake = 0; 
+        
+        // Load High Score
+        this.highScore = parseFloat(localStorage.getItem('neon_dread_highscore')) || 0;
+
+        this.setupEvents();
+        requestAnimationFrame(t => this.loop(t));
+    }
+
+    resize() {
+        this.canvas.width = window.innerWidth;
+        this.canvas.height = window.innerHeight;
+    }
+
+    setupEvents() {
+        window.onresize = () => this.resize();
+        window.onkeydown = e => this.handleKey(e, true);
+        window.onkeyup = e => this.handleKey(e, false);
+
+        // --- TOUCH EVENTS (Virtual Joystick) ---
+        const handleTouch = (e) => {
+            // Prevent default browser zooming/scrolling
+            if (e.type !== 'touchend') e.preventDefault();
+            
+            const touch = e.changedTouches[0];
+
+            if (this.state !== 'PLAY' && e.type === 'touchstart') {
+                this.start();
+                return;
+            }
+
+            if (e.type === 'touchstart') {
+                this.touch.active = true;
+                this.touch.startX = touch.clientX;
+                this.touch.startY = touch.clientY;
+                this.touch.currX = touch.clientX;
+                this.touch.currY = touch.clientY;
+            } else if (e.type === 'touchmove') {
+                this.touch.currX = touch.clientX;
+                this.touch.currY = touch.clientY;
+                
+                // Calculate Vector
+                const dx = this.touch.currX - this.touch.startX;
+                const dy = this.touch.currY - this.touch.startY;
+                const deadzone = 10;
+
+                // Map joystick to input booleans
+                this.input.right = dx > deadzone;
+                this.input.left = dx < -deadzone;
+                this.input.down = dy > deadzone;
+                this.input.up = dy < -deadzone;
+
+            } else if (e.type === 'touchend') {
+                this.touch.active = false;
+                this.input = { up: false, down: false, left: false, right: false };
+            }
+        };
+
+        this.canvas.addEventListener('touchstart', handleTouch, {passive: false});
+        this.canvas.addEventListener('touchmove', handleTouch, {passive: false});
+        this.canvas.addEventListener('touchend', handleTouch, {passive: false});
+    }
+
+    handleKey(e, down) {
+        if (e.key === 'c' && down) DEBUG.enabled = !DEBUG.enabled;
+        if (this.state !== 'PLAY') { if (down) this.start(); return; }
+        switch(e.key) {
+            case 'w': case 'ArrowUp': this.input.up = down; break;
+            case 's': case 'ArrowDown': this.input.down = down; break;
+            case 'a': case 'ArrowLeft': this.input.left = down; break;
+            case 'd': case 'ArrowRight': this.input.right = down; break;
+        }
+    }
+
+    start() {
+        if (this.state === 'PLAY') return;
+        this.ctx.resume && this.ctx.resume(); 
+        
+        this.entities.player = new Player(this.canvas.width, this.canvas.height);
+        this.entities.enemies = [];
+        this.metrics.start = Date.now();
+        this.state = 'PLAY';
+        this.shake = 0;
+        this.narrative.active = false;
+        
+        this.synth.playTone(220, 'triangle', 0.5);
+    }
+
+    update() {
+        if (this.state !== 'PLAY') return;
+
+        this.metrics.now = (Date.now() - this.metrics.start) / 1000;
+        const player = this.entities.player;
+        
+        player.update(this.input, this.canvas.width, this.canvas.height);
+
+        // Spawn
+        if (Math.random() < 0.01 + (this.metrics.now * 0.0005)) {
+            const type = (this.metrics.now > 60 && Math.random() > 0.7) ? 'phantom' : 'leech';
+            this.entities.enemies.push(new Enemy(this.canvas.width, this.canvas.height, type));
+        }
+
+        // Collision
+        let minDist = 9999;
+        this.entities.enemies.forEach((e, i) => {
+            e.update(player);
+            const d = Math2.dist(player.pos, e.pos);
+            
+            if (d < 15) {
+                if (player.takeDamage()) {
+                    if (player.lives <= 0) this.gameOver();
+                    else {
+                        this.synth.playDamage();
+                        this.shake = 20; 
+                    }
+                }
+            }
+            if (d < minDist) minDist = d;
+            if (d > 2000) this.entities.enemies.splice(i, 1);
+        });
+
+        let stress = Math2.clamp(1 - (minDist / 300), 0, 1);
+        if (minDist < 100) player.sanity -= 0.01;
+        this.synth.setFilter(stress);
+
+        if (this.metrics.now > 120 && !this.narrative.active) {
+            this.triggerNarrative("SYSTEM PURGE IMMINENT");
+        }
+    }
+
+    triggerNarrative(text) {
+        this.narrative.active = true;
+        this.narrative.text = text;
+        this.narrative.alpha = 1;
+        this.synth.playTone(50, 'sawtooth', 2.0);
+    }
+
+    draw() {
+        this.ctx.fillStyle = 'rgba(2, 2, 2, 0.4)'; 
+        this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+
+        if (this.state === 'MENU') {
+            this.drawUI('NEON DREAD', 'PRESS OR TAP TO START', 1);
+            return;
+        }
+
+        // Camera Shake
+        this.ctx.save();
+        if (this.shake > 0) {
+            const s = this.shake;
+            this.ctx.translate(Math.random()*s - s/2, Math.random()*s - s/2);
+            this.shake *= 0.9;
+            if(this.shake < 0.5) this.shake = 0;
+        }
+
+        const p = this.entities.player;
+        p.draw(this.ctx);
+        this.entities.enemies.forEach(e => e.draw(this.ctx, 1 - p.sanity));
+        
+        this.ctx.restore(); 
+
+        this.drawHUD();
+        this.drawVirtualJoystick(); // Draw joystick on top
+        
+        if (this.narrative.alpha > 0) {
+            this.ctx.fillStyle = `rgba(255, 0, 0, ${this.narrative.alpha})`;
+            this.ctx.font = 'bold 40px "Courier New"';
+            this.ctx.textAlign = 'center';
+            this.ctx.fillText(Renderer.glitchText(this.narrative.text, p.sanity), this.canvas.width/2, this.canvas.height/2);
+            this.narrative.alpha -= 0.005;
+        }
+
+        if (DEBUG.enabled) this.drawDebugOverlay();
+    }
+
+    drawVirtualJoystick() {
+        if (!this.touch.active) return;
+        
+        const cx = this.touch.startX;
+        const cy = this.touch.startY;
+        const currX = this.touch.currX;
+        const currY = this.touch.currY;
+
+        this.ctx.strokeStyle = `rgba(0, 255, 255, 0.5)`;
+        this.ctx.lineWidth = 2;
+        
+        // Base
+        this.ctx.beginPath();
+        this.ctx.arc(cx, cy, 40, 0, Math.PI*2);
+        this.ctx.stroke();
+
+        // Stick
+        this.ctx.fillStyle = `rgba(0, 255, 255, 0.8)`;
+        this.ctx.beginPath();
+        this.ctx.arc(currX, currY, 15, 0, Math.PI*2);
+        this.ctx.fill();
+        
+        // Connector
+        this.ctx.beginPath();
+        this.ctx.moveTo(cx, cy);
+        this.ctx.lineTo(currX, currY);
+        this.ctx.stroke();
+    }
+
+    drawHUD() {
+        const p = this.entities.player;
+        const time = this.metrics.now.toFixed(2);
+        
+        this.ctx.textAlign = 'left';
+        this.ctx.font = '20px "Courier New"';
+        
+        this.ctx.fillStyle = p.sanity < 0.5 ? PALETTE.danger : PALETTE.text;
+        const label = Renderer.glitchText("SURVIVAL:", p.sanity);
+        this.ctx.fillText(`${label} ${time}`, 30, 40);
+
+        this.ctx.fillStyle = PALETTE.cmyk_y;
+        this.ctx.font = '16px "Courier New"';
+        this.ctx.fillText(`HI_SCORE: ${this.highScore.toFixed(2)}`, 30, 60);
+
+        this.ctx.font = '20px "Courier New"';
+        let lifeStr = "■ ".repeat(p.lives);
+        this.ctx.fillStyle = p.lives === 1 ? PALETTE.danger : PALETTE.cmyk_c;
+        this.ctx.fillText(`INTEGRITY: [${lifeStr}]`, 30, 90);
+
+        let bar = "||||||||||";
+        let level = Math.floor(p.sanity * 10);
+        let sanityStr = bar.substring(0, level);
+        if (p.sanity < 0.3) sanityStr = Renderer.glitchText(sanityStr, 0);
+        
+        this.ctx.fillStyle = PALETTE.text;
+        this.ctx.fillText(`SANITY:    [${sanityStr}]`, 30, 120);
+    }
+
+    drawDebugOverlay() {
+        const x = this.canvas.width - 300;
+        let y = 30;
+        this.ctx.fillStyle = DEBUG.color;
+        this.ctx.font = '12px monospace';
+        this.ctx.textAlign = 'left';
+        const lines = ["-- DEBUG --", `TOUCH: ${this.touch.active}`, `LIVES: ${this.entities.player.lives}`];
+        lines.forEach(line => { this.ctx.fillText(line, x, y); y += 15; });
+    }
+
+    drawUI(title, sub, opacity) {
+        const cx = this.canvas.width / 2;
+        const cy = this.canvas.height / 2;
+        
+        this.ctx.save();
+        this.ctx.globalAlpha = opacity;
+        this.ctx.textAlign = 'center';
+        
+        this.ctx.font = 'bold 60px "Courier New"';
+        this.ctx.fillStyle = 'rgba(255,0,0,0.5)'; this.ctx.fillText(title, cx-4, cy);
+        this.ctx.fillStyle = 'rgba(0,255,255,0.5)'; this.ctx.fillText(title, cx+4, cy);
+        this.ctx.fillStyle = '#fff'; this.ctx.fillText(title, cx, cy);
+        
+        this.ctx.font = '20px "Courier New"';
+        this.ctx.fillStyle = PALETTE.text;
+        this.ctx.fillText(sub, cx, cy + 60);
+        
+        this.ctx.fillStyle = PALETTE.cmyk_y;
+        this.ctx.fillText(`BEST RUN: ${this.highScore.toFixed(2)}s`, cx, cy + 90);
+
+        this.ctx.restore();
+    }
+
+    gameOver() {
+        if (this.metrics.now > this.highScore) {
+            this.highScore = this.metrics.now;
+            localStorage.setItem('neon_dread_highscore', this.highScore);
+        }
+        this.state = 'MENU';
+        this.synth.playNoise(0.5);
+    }
+
+    loop() {
+        this.update();
+        this.draw();
+        requestAnimationFrame(() => this.loop());
+    }
+}
+
+window.onload = () => new Game();
+
+</script>
+</body>
+</html>
